@@ -434,11 +434,11 @@ dy_login_sms_submit(code: "123456")
 
 ### 7.1 先懂这条链路
 
-私信表情走 `dy_chat_sticker(nickname, keyword, pick, flip)`：
+私信表情走 `dy_chat_sticker(nickname, keyword, pick)`：
 
 1. 打开会话 → 点输入框旁的**笑脸**打开表情面板；
 2. **先切「收藏」tab**：收藏里有图时，有本地标签表就按 `keyword`（心情词）匹配标签挑一张；
-   标签都对不上，就按 `pick` 序号从收藏里挑；
+   标签都对不上时，`pick` 为 0 或不填就自动挑一张，不总发第一张；`pick` 大于 0 才按序号挑；
 3. 收藏**为空 / 加载不出来**：本地有通用表情标签表（`favorites.json`）就按 `keyword` 在默认表情里挑；
    没有就回到默认「表情」tab，按 `keyword` 匹配图片名（alt/aria-label），再不行按 `pick` 序号挑；
 4. 发完**回读确认**：只有 `verified:true`（带 evidence）才算真发出去。
@@ -489,8 +489,7 @@ dy_chat_sticker(nickname: "对方昵称", keyword: "开心", pick: 0)
 
 - `nickname` 必须在 `msgAllowTo` 名单里。
 - `keyword` 用**情绪词**：开心 / 笑 / 无语 / 累 / 困 / 生气 / 晚安 / 干饭 / 666 …
-- 匹配不到：换关键词；还不行换 `pick`（从 0 开始）。
-- `flip` 是保留参数，当前实现别依赖它「换一批」。
+- 匹配不到：换关键词。`pick` 为 0 或不填会自动挑，不总发第一张；要指定第几张就传大于 0 的序号。
 - **一次只发一张**，别刷屏。
 
 返回：`verified:true` ⇒ 成功；`status:"unknown"` ⇒ 不确定，**不要自动重发**；

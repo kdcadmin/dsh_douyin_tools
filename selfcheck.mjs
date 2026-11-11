@@ -257,7 +257,7 @@ check('视频理解原型 run.py 在包内', existsSync(join(pluginDir, 'video-u
     comfyMissing?.ok === true && comfyMissing?.exists === false && comfyMissing?.items?.length === 0 && Boolean(comfyMissing?.hint),
     JSON.stringify({ exists: comfyMissing?.exists, n: comfyMissing?.items?.length, hint: String(comfyMissing?.hint || '').slice(0, 40) }))
   // 还原成默认的输出目录（后面的人接手时配置是干净的）
-  await byName.dy_config.execute({ patch: { comfyOutputDir: cfg0.json?.defaults?.comfyOutputDir || 'E:\\Comfy-Desktop\\ComfyUI-Shared\\output' } })
+  await byName.dy_config.execute({ patch: { comfyOutputDir: cfg0.json?.defaults?.comfyOutputDir || '' } })
 
   /* ── ⑦ 投稿：latest 真的会去 ComfyUI 目录里挑最新那个 mp4 ──────── */
   // 造一个假输出目录 + 两个假 mp4（读文件而已，不会真投稿）
@@ -278,7 +278,7 @@ check('视频理解原型 run.py 在包内', existsSync(join(pluginDir, 'video-u
   check('dy_publish 在 MCP 起不来时如实返回 ok:false + error（文件路径照样带回来）',
     pub2?.ok === false && Boolean(pub2?.error) && Boolean(pub2?.video), String(pub2?.error || '').slice(0, 70))
   // 还原：闸门关回去、目录指回默认
-  await byName.dy_config.execute({ patch: { autoPublish: false, comfyOutputDir: cfg0.json?.defaults?.comfyOutputDir || 'E:\\Comfy-Desktop\\ComfyUI-Shared\\output' } })
+  await byName.dy_config.execute({ patch: { autoPublish: false, comfyOutputDir: cfg0.json?.defaults?.comfyOutputDir || '' } })
 
   /* ── ⑧ 跑一轮：用一个假 dsh CLI 验整条链路（不联网、不花 token） ── */
   const argvFile = join(homeDir, 'fake-dsh-argv.json')

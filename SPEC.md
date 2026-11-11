@@ -156,5 +156,5 @@ export function apply(ctx, config) { ... }
 1. `node --check index.js`、`python -m py_compile vendor/douyin-mcp/mcp_server.py` 通过。
 2. `python vendor/douyin-mcp/mcp_server.py --selftest` 能在没有登录的情况下跑完并打印 JSON（`needLogin`）。
 3. 宿主半边能用 stub ctx 冒烟：注册出 31 个工具、HTTP 路由挂上、`dy_status` 返回结构正确。
-4. 装进 `D:\dsh\profiles\desktop`：`dependencies` 加 `link:D:/jev-decision-kit/plugins/dsh-douyin-life`，
+4. 装进 `<profile 目录>`：`dependencies` 加 `link:<插件源码目录>`，
    `dsh.profile.bundles` 加 `dsh-douyin-life`，`node_modules` 里建到源码目录的 junction。**重启 dsh 后生效。**

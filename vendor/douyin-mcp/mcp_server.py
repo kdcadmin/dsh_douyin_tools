@@ -65,7 +65,7 @@ APP_NAME = "douyin-mcp"
 # 按本插件任务口径：家目录固定在 %USERPROFILE%\.dsh\douyin-duty（宿主会把脚本铺到这里再启动）。
 # 需要换位置时用 DSH_DOUYIN_HOME（宿主可传），不要用 DSH_HOME —— 那是 dsh 自己的家。
 HOME = Path(os.environ.get("DSH_DOUYIN_HOME") or (Path.home() / ".dsh" / "douyin-duty"))
-PROFILE_DIR = HOME / "browser"
+# PROFILE_DIR 在浏览器探测之后定义（Chrome / Edge 分目录），不要在这里写死。
 QR_PNG = HOME / "login-qr.png"
 
 HOME_URL = "https://www.douyin.com/"
@@ -195,7 +195,7 @@ def _num(text) -> int:
 # 浏览器
 # ---------------------------------------------------------------------------
 
-SHARED_PORT = int(os.environ.get("DOUYIN_PROFILE_PORT", "9333"))
+# SHARED_PORT 在 _browser_channel() 之后定义（Edge 用基准端口 +1），不要在这里写死。
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -233,12 +233,25 @@ def _find_edge() -> str:
     return ""
 
 
+def _channel_of(exe: str, fallback: str) -> str:
+    low = str(exe or "").lower()
+    if "msedge" in low:
+        return "msedge"
+    if low.endswith("chrome.exe") or "chrome" in low:
+        return "chrome"
+    return fallback
+
+
 def _browser_channel():
-    """返回 (channel, exe)：优先 Chrome，没有就 Edge，都没有就 None（用 Playwright 自带 Chromium）。"""
+    """返回 (channel, exe)。设置里的路径优先；msedge.exe 不会被当成 Chrome。"""
     explicit = os.environ.get("DOUYIN_BROWSER_CHANNEL", "").strip().lower()
     chrome, edge = _find_chrome(), _find_edge()
     if explicit in ("chrome", "msedge", "msedge-beta", "msedge-dev", "msedge-canary"):
-        return explicit, (chrome if explicit == "chrome" else edge)
+        exe = edge if explicit.startswith("msedge") else chrome
+        return _channel_of(exe, explicit), exe
+    pointed = chrome or ""
+    if pointed and "msedge" in pointed.lower():
+        return "msedge", pointed
     if chrome:
         return "chrome", chrome
     if edge:
@@ -247,6 +260,32 @@ def _browser_channel():
 
 
 BROWSER_CHANNEL, BROWSER_EXE = _browser_channel()
+
+
+def _browser_slug() -> str:
+    exe = (BROWSER_EXE or "").lower()
+    channel = BROWSER_CHANNEL or ""
+    if "msedge" in exe or channel.startswith("msedge"):
+        return "msedge"
+    if exe or channel == "chrome":
+        return "chrome"
+    return "chromium"
+
+
+def _profile_dir() -> Path:
+    """Chrome 与 Edge 分开存放。旧版 Chrome 资料仍留在 browser/，避免已登录的要重新扫码。"""
+    slug = _browser_slug()
+    nested = HOME / "browser" / slug
+    legacy = HOME / "browser"
+    if slug == "chrome" and not (nested / "Local State").exists() and (legacy / "Local State").exists():
+        return legacy
+    return nested
+
+
+BROWSER_SLUG = _browser_slug()
+PROFILE_DIR = _profile_dir()
+# Edge 不占用 Chrome 的调试端口。宿主传入的是基准端口。
+SHARED_PORT = int(os.environ.get("DOUYIN_PROFILE_PORT", "9333")) + (1 if BROWSER_SLUG == "msedge" else 0)
 
 
 def _port_open(port: int, timeout: float = 0.6) -> bool:
@@ -263,15 +302,17 @@ def _port_open(port: int, timeout: float = 0.6) -> bool:
 
 
 def _launch_chrome_detached() -> bool:
-    """把 Chrome 当**独立进程**拉起来（不挂在 Playwright 上）。
+    """把本机 Chrome 或 Edge 当独立进程拉起来（不挂在 Playwright 上）。
 
     2026-10-23 事故：浏览器是 MCP 用 launch_persistent_context 起的 ⇒ MCP 一收摊，浏览器跟着死 ⇒
     那一轮后面的点赞/评论全部 `TargetClosedError`（「没发出去」）。改成独立进程 + CDP 连接后，
     MCP 重启多少次浏览器都还活着，登录态也一直在。
+    Edge 与 Chrome 共用这套 Chromium 参数；可执行文件按设置路径或本机探测结果选择。
     """
-    exe = _find_chrome()
+    exe = BROWSER_EXE or _find_edge() or _find_chrome()
+    label = "Edge" if exe and "msedge" in exe.lower() else "Chrome"
     if not exe:
-        log("没找到 chrome.exe（可用 DOUYIN_CHROME_PATH 指定）")
+        log("没找到 chrome.exe 或 msedge.exe（可用 DOUYIN_CHROME_PATH / DOUYIN_EDGE_PATH 指定）")
         return False
     args = [
         exe,
@@ -295,7 +336,7 @@ def _launch_chrome_detached() -> bool:
             creationflags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=creationflags, close_fds=True)
-        log(f"独立拉起 Chrome：{exe} --remote-debugging-port={SHARED_PORT}")
+        log(f"独立拉起 {label}：{exe} --remote-debugging-port={SHARED_PORT}")
         return True
     except Exception as exc:  # noqa: BLE001
         log(f"独立拉起 Chrome 失败：{type(exc).__name__}: {exc}")
@@ -369,7 +410,7 @@ class BrowserManager:
         #    "精简版"评论区 —— **没有发送按钮、打 @ 也不出联想面板**；Playwright 拉起的那份是完整 UI
         #    （Ctrl+Enter 能提交、@ 有候选）。所以"owner"必须由 Playwright 起，其它会话连过来共享。
         #    需要裸 chrome（只想读、不要写）时设 DOUYIN_DETACHED=1。
-        if os.environ.get("DOUYIN_DETACHED") == "1" and not _port_open(SHARED_PORT) and _find_chrome():
+        if os.environ.get("DOUYIN_DETACHED") == "1" and not _port_open(SHARED_PORT) and (BROWSER_EXE or _find_edge() or _find_chrome()):
             _launch_chrome_detached()
             for _ in range(20):
                 await asyncio.sleep(0.5)
@@ -412,9 +453,15 @@ class BrowserManager:
                 self._browser = None
                 self._ctx = None
         try:
+            launch = {}
+            # 有明确 exe 就用它。channel=chrome 配 msedge.exe 会启动失败或开错浏览器。
+            if BROWSER_EXE:
+                launch["executable_path"] = BROWSER_EXE
+            elif BROWSER_CHANNEL:
+                launch["channel"] = BROWSER_CHANNEL
             self._ctx = await self._pw.chromium.launch_persistent_context(
                 str(PROFILE_DIR),
-                **({"channel": BROWSER_CHANNEL} if BROWSER_CHANNEL else {}),
+                **launch,
                 headless=HEADLESS,
                 locale="zh-CN",
                 viewport={"width": 1440, "height": 900},
@@ -439,7 +486,7 @@ class BrowserManager:
         self._ctx.set_default_timeout(15000)
         self._ctx.set_default_navigation_timeout(40000)
         self.mode = "profile"
-        log(f"浏览器起来了：channel={BROWSER_CHANNEL or 'bundled'} profile={PROFILE_DIR} headless={HEADLESS}")
+        log(f"浏览器起来了：channel={BROWSER_CHANNEL or 'bundled'} exe={BROWSER_EXE or 'playwright'} profile={PROFILE_DIR} headless={HEADLESS}")
         if OPEN_LOGIN and not self._login_page_opened:
             self._login_page_opened = True
             try:
@@ -458,27 +505,52 @@ class BrowserManager:
                 log(f"打开登录页失败：{type(exc).__name__}: {exc}")
         return self._ctx
 
-    async def page_chat(self):
-        """私信/聊天专用的第二个标签页：刷视频那一页在跑的时候，回消息不抢同一个页面。"""
+    async def _named_page(self, attr: str, name: str):
+        """同一用途只保留一个已命名标签。私信页和作品页互不新建、互不抢焦点。"""
         ctx = await self.context()
-        if self._chat_page is not None and not self._chat_page.is_closed():
-            return self._chat_page
-        self._chat_page = await ctx.new_page()
-        return self._chat_page
+        current = getattr(self, attr)
+        if current is not None and not current.is_closed():
+            try:
+                await current.evaluate("(n) => { window.name = n }", name)
+            except Exception:
+                pass
+            return current
+        for page in list(ctx.pages):
+            if page.is_closed():
+                continue
+            try:
+                label = await page.evaluate("() => window.name || ''")
+            except Exception:
+                label = ""
+            if label == name:
+                setattr(self, attr, page)
+                if attr == "_own_page":
+                    self.owned_pages.add(page)
+                return page
+        page = await ctx.new_page()
+        try:
+            await page.evaluate("(n) => { window.name = n }", name)
+        except Exception:
+            pass
+        setattr(self, attr, page)
+        if attr == "_own_page":
+            self.owned_pages.add(page)
+        return page
+
+    async def page_chat(self):
+        """私信专用标签。评论和刷视频用另一页，避免三个监听互相关掉对方的标签。"""
+        return await self._named_page("_chat_page", "dsh-douyin-chat")
 
     async def page(self):
-        ctx = await self.context()
-        if self._own_page is not None and not self._own_page.is_closed():
-            return self._own_page
-        self.owned_pages.discard(self._own_page)
-        self._own_page = await ctx.new_page()
-        self.owned_pages.add(self._own_page)
-        return self._own_page
+        return await self._named_page("_own_page", "dsh-douyin-feed")
 
     async def close(self) -> None:
         watcher = globals().get('_dm_event_watcher')
         if watcher is not None:
-            await watcher.close()
+            try:
+                await watcher.close()
+            except Exception:
+                pass
         # cdp / shared 模式：只关我们开的那一个标签页 + 断开连接，
         # **不许关掉浏览器/上下文**（那可能是别的会话正在用的同一个 Chrome）
         shared = self.mode in ("cdp", "shared")
@@ -490,6 +562,7 @@ class BrowserManager:
         except Exception:
             pass
         self._own_page = None
+        self._chat_page = None
         self.owned_pages.clear()
         try:
             if self._ctx is not None and not shared:
@@ -535,13 +608,13 @@ class DmEventWatcher:
         task.add_done_callback(self.tasks.discard)
         task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
 
-    def _emit(self, reason):
+    def _emit(self, reason, changed=True):
         if self.stopped: return
         self.sequence += 1
         if self.queue.full():
             try: self.queue.get_nowait()
             except asyncio.QueueEmpty: pass
-        self.queue.put_nowait({"changed": True, "reason": reason, "sequence": self.sequence})
+        self.queue.put_nowait({"changed": bool(changed), "reason": reason, "sequence": self.sequence})
 
     @staticmethod
     def _douyin(page):
@@ -550,7 +623,13 @@ class DmEventWatcher:
 
     async def start(self, context):
         if self.context is context and not self.stopped:
-            return
+            for old in list(self.pages):
+                if old.is_closed():
+                    self.pages.pop(old, None)
+            for page in list(getattr(context, "pages", []) or []):
+                await self.bind(page)
+            if self.pages:
+                return True
         if self.context is not None:
             await self.close()
         self.stopped = False
@@ -559,12 +638,24 @@ class DmEventWatcher:
         context.on('page', self._on_page)
         for page in list(context.pages):
             await self.bind(page)
-        self._emit('connected')
+        if not self.pages:
+            return False
+        # 连上本身不是新消息。changed 为真才会弹通知。
+        self._emit('connected', changed=False)
+        return True
 
     async def bind(self, page):
         for old in list(self.pages):
             if old.is_closed(): self.pages.pop(old, None)
-        if page in self.pages or len(self.pages) >= 8 or self.stopped:
+        if page in self.pages or len(self.pages) >= 2 or self.stopped:
+            return
+        try:
+            await asyncio.sleep(0.05)
+            role = await page.evaluate("() => window.name || ''")
+        except Exception:
+            role = ""
+        # 读不到名字、作品页、空白页都不挂。否则两个无名页会占满名额，宿主还显示已连接。
+        if role != "dsh-douyin-chat":
             return
         info = {"listeners": [], "signature": None, "pending": False}
         self.pages[page] = info
@@ -606,21 +697,27 @@ class DmEventWatcher:
                 window.__dshDyMessageObserver.observe(document.body,{subtree:true,childList:true,characterData:true,
                     attributes:true,attributeFilter:['src','data-message-id','data-msg-id','data-direction']});
             }""", self.SELECTOR)
-            await self._changed(page, info, 'page-ready')
+            # 页面加载/我们自己导航回来只刷新基线，不算新消息；真新消息走 MutationObserver 的 hint。
+            await self._changed(page, info, 'page-ready', emit=False)
         except Exception:
             pass  # Page navigation/disconnection is repaired on the next start/reconcile.
 
     async def _changed(self, page, info, reason, emit=True):
+        """只看「最后一条入站消息」有没有变。
+
+        我们自己打开会话、已读状态刷新、页面重渲染都会改 DOM，但最后一条入站消息不变；
+        以前拿整页签名比对，会把这些变化弹成「有新消息」。
+        """
         try:
             await asyncio.sleep(0.15)
             if self.stopped or page.is_closed() or not self._douyin(page): return
-            value = await page.evaluate(r"""(selector) => Array.from(document.querySelectorAll(selector)).slice(-120).map(e=>[
-                e.getAttribute('data-message-id')||e.getAttribute('data-msg-id')||'',
-                (e.innerText||'').slice(-1500),Array.from(e.querySelectorAll('img')).map(x=>x.currentSrc||x.src)
-            ])""", self.SELECTOR)
-            signature = hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
-            if signature != info['signature']:
-                info['signature'] = signature
+            last_inbound = ""
+            for message in await _message_snapshot(page):
+                if message.get("direction") == "inbound":
+                    last_inbound = str(message.get("messageId") or "")
+            # 找不到入站消息时保持原基线（页面可能只是被我们导航到别处），不能当成变化。
+            if last_inbound and last_inbound != info['signature']:
+                info['signature'] = last_inbound
                 if emit: self._emit(reason)
         except Exception:
             pass
@@ -628,12 +725,16 @@ class DmEventWatcher:
             info['pending'] = False
 
     async def acknowledge(self):
-        # Switching conversations during a read creates DOM changes of our own.
-        # Settle those before draining hints; next incoming change still wakes the waiter.
-        pending = list(self.tasks)
-        if pending: await asyncio.gather(*pending, return_exceptions=True)
-        for page, info in list(self.pages.items()):
-            await self._changed(page, info, 'reconciled', emit=False)
+        # 我们自己切换会话后，页面还会继续渲染、刷新已读状态。
+        # 先取一次基线，等一拍再取一次：把「刚打开的会话」和随后的渲染都压进基线。
+        async def settle():
+            pending = list(self.tasks)
+            if pending: await asyncio.gather(*pending, return_exceptions=True)
+            for page, info in list(self.pages.items()):
+                await self._changed(page, info, 'reconciled', emit=False)
+        await settle()
+        await asyncio.sleep(1.0)
+        await settle()
         while not self.queue.empty():
             try: self.queue.get_nowait()
             except asyncio.QueueEmpty: break
@@ -1993,6 +2094,146 @@ def _norm_comment_text(s: str) -> str:
     return s
 
 
+async def _publish_reply_api(page, aweme_id: str, text: str, reply_cid: str) -> dict:
+    """在当前抖音页面里 POST 一次 /comment/publish/。
+
+    sent=False：请求没离开页面，调用方可以改走评论图标。
+    sent=True：已经提交过，无论回执是否合格都不能再发第二次。
+    """
+    try:
+        data = await page.evaluate(
+            """async ({aid, text, replyCid}) => {
+                const q = new URLSearchParams({
+                    device_platform: 'webapp',
+                    aid: '6383',
+                    channel: 'channel_pc_web',
+                    pc_client_type: '1',
+                    version_code: '170400',
+                    version_name: '17.4.0',
+                    cookie_enabled: 'true',
+                    screen_width: String((screen && screen.width) || 1920),
+                    screen_height: String((screen && screen.height) || 1080),
+                    browser_language: navigator.language || 'zh-CN',
+                    browser_platform: navigator.platform || 'Win32',
+                    browser_name: 'Chrome',
+                    browser_online: 'true',
+                    engine_name: 'Blink',
+                    os_name: 'Windows',
+                    os_version: '10',
+                    platform: 'PC',
+                });
+                let path = '/aweme/v1/web/comment/publish/?' + q.toString();
+                try {
+                    const signer = window.byted_acrawler;
+                    if (signer && typeof signer.sign === 'function') {
+                        const extra = signer.sign({ url: path });
+                        if (typeof extra === 'string' && extra) {
+                            path += '&' + extra.replace(/^\\?/, '').replace(/^&/, '');
+                        } else if (extra && extra['X-Bogus']) {
+                            path += '&X-Bogus=' + encodeURIComponent(extra['X-Bogus']);
+                        }
+                    }
+                } catch (e) {}
+                const body = new URLSearchParams({
+                    aweme_id: aid,
+                    text: text,
+                    text_extra: '[]',
+                    reply_id: replyCid,
+                    reply_to_reply_id: '0',
+                    comment_send_celltime: '3000',
+                    comment_video_celltime: '3000',
+                    one_level_comment_rank: '-1',
+                    paste_edit_method: 'non_paste',
+                });
+                const ctl = new AbortController();
+                const timer = setTimeout(() => ctl.abort(), 12000);
+                try {
+                    const r = await fetch(path, {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: {
+                            'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                            'accept': 'application/json, text/plain, */*',
+                        },
+                        body: body.toString(),
+                        signal: ctl.signal,
+                    });
+                    clearTimeout(timer);
+                    const raw = await r.text();
+                    let json = null;
+                    try { json = JSON.parse(raw); } catch (e) { json = null; }
+                    return { http: r.status, json: json, raw: json ? '' : String(raw || '').slice(0, 180) };
+                } catch (e) {
+                    clearTimeout(timer);
+                    return { http: 0, error: String((e && e.message) || e) };
+                }
+            }""",
+            {"aid": str(aweme_id), "text": text, "replyCid": str(reply_cid)},
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"sent": False, "error": f"{type(exc).__name__}: {exc}"}
+    if not isinstance(data, dict):
+        return {"sent": False, "error": "评论接口没有返回"}
+    if data.get("error") and not data.get("http"):
+        return {"sent": False, "error": str(data.get("error"))}
+    return {
+        "sent": True,
+        "http": data.get("http"),
+        "data": data.get("json") if isinstance(data.get("json"), dict) else {},
+        "raw": data.get("raw") or "",
+    }
+
+
+async def _note_reply_via_api(page, aid: str, text: str, reply_cid: str, notes: list) -> dict | None:
+    """图文回复不依赖评论面板。返回 None 表示请求没发出，可以改走页面。"""
+    try:
+        known = await _fetch_comments_api(page, aid, 50)
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"评论接口没列出评论：{type(exc).__name__}")
+        return None
+    if str(reply_cid) not in {str(x.get("cid") or "") for x in known}:
+        return _err(
+            f"找不到 cid={reply_cid} 对应的评论（DOM 不暴露 cid，接口里也没有）",
+            aweme_id=aid, notes=notes,
+        )
+    published = await _publish_reply_api(page, aid, text, reply_cid)
+    if not published.get("sent"):
+        notes.append(f"评论接口没发出去：{published.get('error') or '未知原因'}")
+        return None
+    _submitted()
+    notes.append("图文作品走评论接口回复，没有依赖评论面板")
+    data = published.get("data") or {}
+    if data.get("status_code", 0) != 0:
+        return _err(
+            "平台拒绝了这条图文回复，没有再从页面发一次",
+            status="failed", status_code=data.get("status_code"), aweme_id=aid, notes=notes,
+        )
+    comment = data.get("comment") or {}
+    cid = str(comment.get("cid") or "")
+    posted_aid = str(comment.get("aweme_id") or "")
+    parent = str(comment.get("reply_id") or comment.get("reply_to_reply_id") or "")
+    if cid and posted_aid == aid and parent == str(reply_cid):
+        return _ok(
+            aweme_id=aid, cid=cid, text=comment.get("text") or text, reply_cid=parent,
+            verified=True, evidence="comment-publish-api", notes=notes,
+        )
+    try:
+        kids = await _fetch_reply_children(page, aid, str(reply_cid))
+    except Exception:
+        kids = []
+    for child in kids:
+        if str(child.get("text") or "").strip() == text.strip() and child.get("cid"):
+            notes.append("接口回执不完整，但回复列表里出现了这句")
+            return _ok(
+                aweme_id=aid, cid=str(child.get("cid")), text=text, reply_cid=str(reply_cid),
+                verified=True, evidence="reply-list-api", notes=notes,
+            )
+    return _err(
+        "图文回复已提交但没有平台回执，未自动重发",
+        status="unknown", aweme_id=aid, http=published.get("http"), notes=notes,
+    )
+
+
 async def _find_media_comment(items, source, cid):
     """Match a media comment by real CID or unique media+author, never API row order."""
     expected = {urlparse(x['url']).path for x in _parse_comment(source or {}).get('attachments', [])}
@@ -2011,6 +2252,27 @@ async def _find_media_comment(items, source, cid):
             matches.append(item)
     if len(direct) == 1: return direct[0]
     return matches[0] if not direct and len(matches) == 1 else None
+
+
+def _comment_text_arrived(before: str, now: str, *needles: str) -> bool:
+    before = before or ""
+    now = now or ""
+    return any(n and n in now and n not in before for n in needles)
+
+
+async def _comment_visible_text(page) -> str:
+    """评论列表文本，去掉输入框。没有评论列表时用正文，同样去掉输入框。"""
+    try:
+        text = await page.evaluate("""() => {
+            const list = document.querySelector('[data-e2e="comment-list"]');
+            const root = list || document.body;
+            const clone = root.cloneNode(true);
+            clone.querySelectorAll('textarea,input,[contenteditable="true"]').forEach(node => node.remove());
+            return clone.innerText || '';
+        }""")
+        return str(text or "")
+    except Exception:
+        return ""
 
 
 async def _comment_core(page, ctx, aweme_id: str, text: str, reply_cid: str, mention: str = "", reply_index: int = -1) -> dict:
@@ -2095,6 +2357,13 @@ async def _comment_core(page, ctx, aweme_id: str, text: str, reply_cid: str, men
             await page.mouse.click(pos["x"], pos["y"])
             notes.append(f"按「回复」序号 {idx} 回（页面共 {pos.get('n')} 个）")
         elif reply_cid:
+            # 图文页没有视频评论面板。先用评论接口对上 cid 再发一次；
+            # 请求没出去才落到下面的评论图标。@ 提醒仍走页面，接口组不出 mention。
+            if is_note and not str(mention or "").strip():
+                api_result = await _note_reply_via_api(page, aid, text, str(reply_cid), notes)
+                if api_result is not None:
+                    return api_result
+                notes.append("评论接口没发出去，改走页面上的评论图标")
             # DOM 里没有 cid 属性；用 /comment/list/ 的顺序把 cid 映射到第几条评论
             await cmt_net.wait_for(lambda u, d: isinstance(d.get("comments"), list), timeout=8.0)
             idx = None
@@ -2260,6 +2529,8 @@ async def _comment_core(page, ctx, aweme_id: str, text: str, reply_cid: str, men
         await box.click(timeout=3000)
         await page.keyboard.press("Control+A")
         await page.keyboard.press("Backspace")
+        # 基线必须在打字前取，并且去掉输入框。打完再取的话，草稿已经在正文里，后面的「新出现」判断会永远失败。
+        before_cmt_text = await _comment_visible_text(page)
 
         # ⭐ @ 真人提醒（2026-10-23 实测跑通）：打 "@昵称" → 等联想面板 → 点那一行（整行，207×88 那种）
         #    纯文本 @ 不算提醒；必须点到候选项，编辑器里才会变成真正的 mention。
@@ -2308,13 +2579,6 @@ async def _comment_core(page, ctx, aweme_id: str, text: str, reply_cid: str, men
                 return _err("评论内容填不进去", aweme_id=aid, notes=notes)
         # Submit exactly once. An absent acknowledgement is unknown, never a retry.
         try:
-            before_cmt_text = await page.evaluate("""() => {
-                const l = document.querySelector('[data-e2e="comment-list"]');
-                return (l ? l.innerText : document.body.innerText) || '';
-            }""")
-        except Exception:
-            before_cmt_text = ""
-        try:
             before_children = {c["cid"] for c in await _fetch_reply_children(page, aid, str(reply_cid or "")) if c.get("cid")}
         except Exception:
             before_children = set()
@@ -2333,18 +2597,17 @@ async def _comment_core(page, ctx, aweme_id: str, text: str, reply_cid: str, men
                     cid2 = str(c.get("cid") or "")
                     if not cid2 or cid2 in before_children:
                         continue
-                    if text and str(c.get("text") or "").strip() == text.strip():
+                    posted = str(c.get("text") or "").strip()
+                    # 真正打进输入框的是去掉开头 @ 的 body_text。平台回执可能不含 @。
+                    if posted and posted in {text.strip(), body_text.strip()}:
                         notes.append("接口回执：回复列表里出现了这句")
                         return _ok(aweme_id=aid, cid=cid2, text=text, reply_cid=str(reply_cid or ""),
                                    verified=True, evidence="reply-list-api", notes=notes)
             try:
                 for _ in range(4):
                     await page.wait_for_timeout(800)
-                    now_text = await page.evaluate("""() => {
-                        const l = document.querySelector('[data-e2e="comment-list"]');
-                        return (l ? l.innerText : document.body.innerText) || '';
-                    }""")
-                    if text and text in now_text and text not in before_cmt_text:
+                    now_text = await _comment_visible_text(page)
+                    if _comment_text_arrived(before_cmt_text, now_text, body_text.strip(), text.strip()):
                         return _ok(aweme_id=aid, cid="", text=text, reply_cid=str(reply_cid or ""),
                                    verified=True, evidence="comment-text-appears", notes=notes)
             except Exception:
@@ -3539,7 +3802,9 @@ async def douyin_dm_events(wait_seconds: float = 25, acknowledge: bool = False, 
                 await _goto(page, 'https://www.douyin.com/jingxuan', settle=1)
             if _dm_event_watcher is None:
                 _dm_event_watcher = DmEventWatcher()
-            await _dm_event_watcher.start(context)
+            bound = await _dm_event_watcher.start(context)
+            if bound is False:
+                return j(_err('消息监听没有挂上聊天页', mode='events', connected=False))
             if acknowledge:
                 await _dm_event_watcher.acknowledge()
         # Crucial: waiting for an event must not hold the account/browser lock.
@@ -4115,11 +4380,6 @@ async def _send_chat_part(page, editor, part):
         before_emoji = await page.evaluate(r"""() => document.querySelectorAll('[class*="MessageItemEmojiemojiBox"]').length""")
     except Exception:
         before_emoji = 0
-    before_out = sum(1 for m in before_items if m.get("direction") == "outbound")
-    try:
-        before_body = await page.evaluate("() => (document.body.innerText||'').replace(/\\s+/g,'')")
-    except Exception:
-        before_body = ""
     kind = part.get("kind")
     await editor.click()
     await page.keyboard.press("Control+A")
@@ -4307,20 +4567,9 @@ async def _send_chat_part(page, editor, part):
             if (kind == "text" and mt == expected) or \
                (kind == "sticker" and expected_media and expected_media in (m.get("media") or [])):
                 return _ok(verified=True, messageId=m["messageId"], kind=kind, evidence="new-outbound-message")
-        # 兜底 1：整页文本出现刚发的内容（发送前没有）
-        if kind == "text" and expected:
-            try:
-                body = await page.evaluate("() => (document.body.innerText||'').replace(/\\s+/g,'')")
-            except Exception:
-                body = ""
-            if expected in body and expected not in before_body:
-                return _ok(verified=True, messageId="body-text", kind=kind, evidence="body-text-appears")
-        # 兜底 2：出站气泡数量增加了（表情包/图片这类比文本更难精确比对）
-        if kind == "sticker":
-            now_out = sum(1 for m in msgs if m.get("direction") == "outbound")
-            if now_out > before_out:
-                return _ok(verified=True, messageId="outbound-count", kind=kind, evidence="outbound-count-increased")
-            # 兜底 3：表情气泡数量增加了（收藏表情最稳的判据）
+        # 数量变多不够。列表没渲染时基线是 0，滚动重绘也会让旧气泡变多。
+        # 只有发送前已经能数到表情气泡、并且数量增加，才接受这个兜底。
+        if kind == "sticker" and before_emoji > 0:
             try:
                 now_emoji = await page.evaluate(r"""() => document.querySelectorAll('[class*="MessageItemEmojiemojiBox"]').length""")
                 if now_emoji > before_emoji:
@@ -4435,12 +4684,12 @@ async def douyin_chat_batch(nickname: str, messages: str = "") -> str:
 
 
 @restricted_tool()
-async def douyin_chat_sticker(nickname: str, keyword: str = "", pick: int = 0, flip: int = 0) -> str:
+async def douyin_chat_sticker(nickname: str, keyword: str = "", pick: int = 0) -> str:
     async def impl():
         ctx = await _browser.context()
         page = await _browser.page_chat()
         editor = await _open_conversation(page, ctx, nickname)
-        return await _send_chat_part(page, editor, {"kind": "sticker", "keyword": keyword, "pick": pick, "flip": flip})
+        return await _send_chat_part(page, editor, {"kind": "sticker", "keyword": keyword, "pick": pick})
     return j(await _guard(impl, 90))
 
 

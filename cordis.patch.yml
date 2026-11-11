@@ -5,7 +5,7 @@
 # `dsh.profile.bundles` 里列出 `dsh-douyin-life` 即生效，不用手改 profile 的 patch：
 #
 #   dsh plugin --profile desktop add dsh-douyin-life
-#   （本地开发：dsh plugin --profile desktop add link:D:/jev-decision-kit/plugins/dsh-douyin-life）
+#   （本地开发：dsh plugin --profile desktop add link:<插件源码目录>）
 #
 # 🔴 `id` 必须等于 index.js 里的 `export const name`（`douyin-life`）：
 #    设置层的命名空间 ns、volatile 写入、loader entry 认的都是这个 id。

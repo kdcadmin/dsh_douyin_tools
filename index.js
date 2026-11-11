@@ -575,7 +575,7 @@ export function apply(ctx, config) {
   // ⭐ 点「浏览器登录」时创建：MCP 用带界面模式重启，并自动打开抖音登录页（扫码/短信都在窗口里完成）
   const loginBrowserFlagFile = join(stateDir, '.login-browser')
   const hasLoginBrowserFlag = () => { try { return existsSync(loginBrowserFlagFile) } catch { return false } }
-  const mcpKeyNow = () => { const p = pythonNow(); return `${p.command}|${p.args.join(' ')}|${scriptPath}|${cfg.cdpUrl}|${(hasCaptchaFlag() || hasLoginBrowserFlag()) ? 'headed' : 'headless'}|${existsSync(scriptPath) ? statSync(scriptPath).mtimeMs : 0}` }
+  const mcpKeyNow = () => { const p = pythonNow(); return `${p.command}|${p.args.join(' ')}|${scriptPath}|${cfg.cdpUrl}|${chromeNow().path}|${(hasCaptchaFlag() || hasLoginBrowserFlag()) ? 'headed' : 'headless'}|${existsSync(scriptPath) ? statSync(scriptPath).mtimeMs : 0}` }
 
   const ensureMcp = async () => {
     if (mcp && mcpKey === mcpKeyNow()) return mcp
@@ -600,6 +600,7 @@ export function apply(ctx, config) {
         DOUYIN_HEADLESS: (hasCaptchaFlag() || hasLoginBrowserFlag()) ? '0' : '1',
         DOUYIN_OPEN_LOGIN: hasLoginBrowserFlag() ? '1' : '0',
         DOUYIN_CDP_URL: String(cfg.cdpUrl || ''),
+        ...browserLaunchEnv(),
         // 多实例隔离：每个家目录一个独立端口；视频理解原型也用这个端口连同一份浏览器
         DOUYIN_PROFILE_PORT: String(profilePort),
         DOUYIN_VIDEO_LAB: videoLabDir,
@@ -695,8 +696,11 @@ export function apply(ctx, config) {
       if (!allowed && !force) return { ok: false, blocked: true, error: '动作未获授权、目标不在名单、作品不属于本人或已发送', kind }
       const ledger = readLedger()
       const old = ledger.actions[key]
-      if (old && ['pending', 'unknown', 'succeeded'].includes(old.status) && !force) {
-        return { ok: false, already: old.status === 'succeeded', status: old.status, error: old.status === 'succeeded' ? '该动作已完成，未重复发送' : '此前发送状态待核对，未自动重发' }
+      if (old && ['pending', 'unknown', 'interrupted', 'succeeded'].includes(old.status) && !force) {
+        const held = old.status === 'succeeded'
+          ? '该动作已完成，未重复发送'
+          : '此前发送没有平台回执，未自动重发。请先核对会话，确认没有发出再处理'
+        return { ok: false, already: old.status === 'succeeded', status: old.status, verified: false, error: held }
       }
       const uncertain = Object.values(ledger.actions).filter(a => a.day === dayKey() && a.kind === kind && ['pending','unknown'].includes(a.status)).length
       used = Math.max(used, Object.values(ledger.actions).filter(a => a.day === dayKey() && a.kind === kind && a.status === 'succeeded').length)
@@ -1466,11 +1470,12 @@ export function apply(ctx, config) {
     ].join('\n') + '\n'
     appendMemory(block)
     // ⭐ 同时写进「记忆插件」的 memory.db：主人 / 大肥鱼 分开两条，一眼能看出谁说了什么、回了没有
+    //    类型用 douyin-dm（聊天记录），不占 fact 的位置；importance 降到 0.4，让它正常衰减
     try {
       const ws = process.cwd()
-      call('memory_write', { content: `主人: ${clean(userText)}（私信 · ${name}）`, type: 'fact', tags: `私信,主人`, importance: 0.7, workspace_path: ws }, { timeoutMs: 30_000 }).catch(() => {})
+      call('memory_write', { content: `主人: ${clean(userText)}（私信 · ${name}）`, type: 'douyin-dm', tags: `私信,主人,douyin-dm`, importance: 0.4, workspace_path: ws }, { timeoutMs: 30_000 }).catch(() => {})
       if (clean(replyText)) {
-        call('memory_write', { content: `大肥鱼: ${clean(replyText)}（私信 · ${name}）`, type: 'fact', tags: `私信,大肥鱼`, importance: 0.6, workspace_path: ws }, { timeoutMs: 30_000 }).catch(() => {})
+        call('memory_write', { content: `大肥鱼: ${clean(replyText)}（私信 · ${name}）`, type: 'douyin-dm', tags: `私信,大肥鱼,douyin-dm`, importance: 0.35, workspace_path: ws }, { timeoutMs: 30_000 }).catch(() => {})
       }
     } catch { /* 写不进也不影响聊天 */ }
   }
@@ -1518,10 +1523,23 @@ export function apply(ctx, config) {
       const info = await res.json()
       return { ok: true, url: base, browser: String(info?.Browser || ''), ws: String(info?.webSocketDebuggerUrl || '') }
     } catch (e) {
-      return { ok: false, url: base, error: String(e?.message ?? e), hint: 'Chrome 没带调试端口在跑：调 dy_chrome_open（先全关 Chrome）' }
+      return { ok: false, url: base, error: String(e?.message ?? e), hint: '浏览器没带调试端口在跑：调 dy_chrome_open（先关掉对应的 Chrome 或 Edge）' }
     }
   }
 
+  const isEdgeExe = (p) => /msedge\.exe$/i.test(String(p || ''))
+  const browserUserDataDir = (exe) => {
+    if (process.platform === 'win32' && isEdgeExe(exe)) {
+      return join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Edge', 'User Data')
+    }
+    return chromeUserDataDir()
+  }
+  const browserLaunchEnv = () => {
+    const exe = chromeNow()
+    if (!exe.path) return {}
+    if (isEdgeExe(exe.path)) return { DOUYIN_EDGE_PATH: exe.path, DOUYIN_BROWSER_CHANNEL: 'msedge' }
+    return { DOUYIN_CHROME_PATH: exe.path, DOUYIN_BROWSER_CHANNEL: 'chrome' }
+  }
   /** 常见安装位置 + 注册表式路径探测 */
   const chromeNow = () => {
     const explicit = String(cfg.chromePath || '').trim()
@@ -1533,6 +1551,8 @@ export function apply(ctx, config) {
           join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
           join(process.env.LOCALAPPDATA || '', 'Chromium', 'Application', 'chrome.exe'),
           join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
         ]
       : ['/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/chromium']
     for (const p of cands) { if (p && existsSync(p)) return { path: p, via: 'probe' } }
@@ -1546,12 +1566,13 @@ export function apply(ctx, config) {
       ? join(process.env.HOME || '', 'Library', 'Application Support', 'Google', 'Chrome')
       : join(process.env.HOME || '', '.config', 'google-chrome')
 
-  const chromeRunning = () => {
+  const chromeRunning = (exe = '') => {
     try {
       const req = createRequire(import.meta.url)
       const { execFileSync } = req('node:child_process')
-      const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq chrome.exe', '/NH'], { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore','pipe','ignore'] })
-      return /chrome\.exe/i.test(out)
+      const image = isEdgeExe(exe) ? 'msedge.exe' : 'chrome.exe'
+      const out = execFileSync('tasklist', ['/FI', `IMAGENAME eq ${image}`, '/NH'], { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore','pipe','ignore'] })
+      return new RegExp(image, 'i').test(out)
     } catch { return false }
   }
 
@@ -1560,24 +1581,25 @@ export function apply(ctx, config) {
     const before = await cdpProbe(1200)
     if (before.ok) return { ok: true, already: true, ...before, hint: 'CDP 端口本来就通，直接用' }
     const exe = chromeNow()
-    if (!exe.path) return { ok: false, error: '没找到 Chrome', hint: '在设置里把 chromePath 指到 chrome.exe' }
-    if (chromeRunning()) {
+    const browserName = isEdgeExe(exe.path) ? 'Edge' : 'Chrome'
+    if (!exe.path) return { ok: false, error: '没找到 Chrome 或 Edge', hint: '在设置里把 chromePath 指到 chrome.exe 或 msedge.exe' }
+    if (chromeRunning(exe.path)) {
       return {
         ok: false,
         needClose: true,
         chrome: exe.path,
-        hint: 'Chrome 正在跑，带着同一个默认 profile 再拉一次不会开调试端口。先把所有 Chrome 窗口关掉（确认托盘/后台也没了），再调一次 dy_chrome_open。',
+        hint: `${browserName} 正在跑，带着同一个默认 profile 再拉一次不会开调试端口。先把所有 ${browserName} 窗口关掉（确认托盘/后台也没了），再调一次 dy_chrome_open。`,
         command: `"${exe.path}" --remote-debugging-port=${port}`,
       }
     }
     const args = [`--remote-debugging-port=${port}`, '--remote-allow-origins=*', '--no-first-run', '--no-default-browser-check']
-    const udd = chromeUserDataDir()
+    const udd = browserUserDataDir(exe.path)
     if (udd && existsSync(udd)) args.push(`--user-data-dir=${udd}`)
     try {
       const child = spawn(exe.path, args, { detached: true, stdio: 'ignore', windowsHide: false })
       await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
       child.unref()
-      log(`拉 Chrome：${exe.path} --remote-debugging-port=${port}`)
+      log(`拉 ${browserName}：${exe.path} --remote-debugging-port=${port}`)
     } catch (e) {
       return { ok: false, error: String(e?.message ?? e), chrome: exe.path }
     }
@@ -1921,6 +1943,7 @@ export function apply(ctx, config) {
         ? `开着（默认只存草稿：${cfg.publishDraft ? '是，等本人过一眼' : '否，会真发出去'}）`
         : '关着（这条别碰，也不要调 dy_publish）'}。`
       + '只使用 overlay 实际暴露的 douyin_* 工具；dy_comfy_list、dy_reply_round 不在本会话中，不要反复调用。发表回复用 douyin_comment 的 reply_cid；投稿必须提供实际 video_path，草稿以宿主设置为准。选中并记录前须调用 douyin_watch，成功后由宿主记入挑选账本。'
+      + '发送结果只有 ok 且 verified 同时为真才算发出。输入框里的草稿、ok 为真但没有 verified、以及 status 为 unknown 或 interrupted，都要说未确认。这一轮没有核对工具，禁止把这些情况说成已经发出去，也禁止自动重发。'
       + '工具经本机宿主执行，宿主会强制额度、对象名单和幂等检查。公开普通评论开关=' + cfg.autoCommentPlain + '；回复开关=' + cfg.autoReply + '。只有工具明确 ok=true 且 verified=true 才能写已发送；unknown 不重发。不得直接执行浏览器脚本、启动其他 MCP 或改写账本。最后汇报结果。'
   }
 
@@ -2038,6 +2061,7 @@ export function apply(ctx, config) {
           //    （\\.\\pipe\\…）被拒 ⇒ EPERM。这两行把它放开到完整访问，实测 douyin_whoami 能通。
 
           ...(String(cfg.cdpUrl || '').trim() ? { DOUYIN_CDP_URL: String(cfg.cdpUrl).trim() } : {}),
+          ...browserLaunchEnv(),
           ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
           ...dsh.env,
         }),
@@ -2114,6 +2138,57 @@ export function apply(ctx, config) {
       return true
     } catch { return false }
   }
+  const recoverInterrupted = () => {
+    const markFile = join(stateDir, '.recovery-pid')
+    try {
+      if (String(readFileSync(markFile, 'utf8')).trim() === String(process.pid)) return
+    } catch { /* 这个进程还没扫过 */ }
+    let actions = 0
+    let drafts = 0
+    try {
+      const ledger = readLedger()
+      for (const rec of Object.values(ledger.actions || {})) {
+        if (rec && rec.status === 'pending') {
+          rec.status = 'interrupted'
+          rec.finishedAt = new Date().toISOString()
+          rec.error = '上次进程在发送完成前退出。未记为已发送，也不会自动重发'
+          actions += 1
+        }
+      }
+      if (actions) writeLedger(ledger)
+    } catch (e) { log('恢复未完成动作失败：' + String(e?.message ?? e)) }
+    try {
+      let names = []
+      try { names = readdirSync(dmLogDir).filter((name) => /^\d{4}-\d{2}-\d{2}\.json$/.test(name)) } catch { names = [] }
+      const changed = []
+      for (const name of names) {
+        const day = name.slice(0, 10)
+        const items = readDmDay(day)
+        let touched = false
+        for (const it of items) {
+          if (!it || it.replied || it.finished) continue
+          if (it.status !== 'pending') continue
+          it.finished = true
+          it.replied = false
+          if (it.replyText) {
+            it.status = 'interrupted'
+            it.error = '上次进程退出时这句回复没有发送回执。输入框里的草稿不算已发送'
+          } else {
+            it.status = 'failed'
+            it.tries = Number(it.tries || 0)
+            it.error = '上次进程在写出回复前退出，未发送'
+          }
+          drafts += 1
+          touched = true
+        }
+        if (touched) changed.push(...items)
+      }
+      if (changed.length) writeDmLog(changed)
+    } catch (e) { log('恢复未完成私信失败：' + String(e?.message ?? e)) }
+    try { writeFileSync(markFile, String(process.pid), 'utf8') } catch { /* 记不上下次还会再扫；状态改写本身是幂等的 */ }
+    if (actions || drafts) log(`关机恢复：${actions} 条动作改为待核对，${drafts} 条未完成回复已解除卡住状态`)
+  }
+  try { recoverInterrupted() } catch (e) { log('关机恢复失败：' + String(e?.message ?? e)) }
   const dmPrior = (items, name, key) => [...items].reverse().find(x => x.key === key)
     || (() => { const last = readJson(dmCursorFile, {})[name]; return last?.key === key ? last : null })()
   const dmReplyPrompt = (name, text, sharedMemo = '', message = null) => [
@@ -2415,7 +2490,8 @@ export function apply(ctx, config) {
           }
           const key = dmMessageKey(contact, message)
           const prior = dmPrior(items, contact, key)
-          if (prior && (prior.replied || prior.failed || ['pending','unknown','sent'].includes(prior.status))) break
+          if (prior && (prior.replied || ['pending','unknown','sent','interrupted'].includes(prior.status))) break
+          if (prior && prior.failed && prior.replyText) break
           if (prior && (Number(prior.tries || 0) >= 2 || now - Number(prior.at || 0) < 120000)) break
           picked = { name: contact, text: dmMessagePreview(message), message, key }
           break
@@ -2540,6 +2616,29 @@ export function apply(ctx, config) {
     }
   }
 
+  let lastEarToastAt = 0
+  const notifyEar = (title, body) => {
+    if (Date.now() - lastEarToastAt < 60000) return
+    lastEarToastAt = Date.now()
+    log(`${title}：${body}`)
+    if (process.platform !== 'win32') return
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      'Add-Type -AssemblyName System.Drawing',
+      '$n = New-Object System.Windows.Forms.NotifyIcon',
+      '$n.Icon = [System.Drawing.SystemIcons]::Information',
+      '$n.Visible = $true',
+      `$n.ShowBalloonTip(4000, ${JSON.stringify(String(title).slice(0, 40))}, ${JSON.stringify(String(body).slice(0, 120))}, 'Info')`,
+      'Start-Sleep -Milliseconds 4500',
+      '$n.Dispose()',
+    ].join('; ')
+    try {
+      const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script], { windowsHide: true, stdio: 'ignore' })
+      child.on('error', () => {})
+      child.unref()
+    } catch { /* 通知失败不影响监听 */ }
+  }
+
   const startDmWatcher = () => {
     if (dmWatchTimer || dmWatcherDisposed) return
     let backoff = 5000
@@ -2563,7 +2662,11 @@ export function apply(ctx, config) {
           dmWatcherState.connected = true
           dmWatcherState.error = ''
           backoff = 5000
-          if (event.changed) { dmWatchDirty = true; dmWatcherState.lastEventAt = Date.now() }
+          if (event.changed) {
+            dmWatchDirty = true
+            dmWatcherState.lastEventAt = Date.now()
+            notifyEar('抖音有新消息', '私信页面有变化。打开插件可查看，未核对前不会当作已回复。')
+          }
         }
         if (dmWatcherDisposed) return
         if (dmWatchDirty || Date.now() - Number(dmWatcherState.lastReconcileAt || 0) >= 120000) {
@@ -2655,7 +2758,7 @@ export function apply(ctx, config) {
         mcpRunning: Boolean(mcp?.running),
         dshCli: dshCliCached() || findDesktopCli({ pluginDir })?.command || '',
         comfy: { url: comfyBase(), outputDir: comfyDir, outputDirExists: Boolean(comfyDir) && existsSync(comfyDir), workflow: Boolean(String(cfg.comfyWorkflow || '').trim()), draftByDefault: Boolean(cfg.publishDraft) },
-        cdp: { url: cdpBase(), ...(await cdpProbe(1200)), chrome: chromeNow(), running: chromeRunning() },
+        cdp: { url: cdpBase(), ...(await cdpProbe(1200)), chrome: chromeNow(), running: chromeRunning(chromeNow().path) },
         reportLevel: String(cfg.reportLevel || 'full'),
       }
     },
@@ -2865,8 +2968,7 @@ export function apply(ctx, config) {
     parameters: {
       nickname: { type: 'string', description: '发给谁' },
       keyword: { type: 'string', description: '搜什么关键词（默认「大肥鱼」）' },
-      pick: { type: 'number', description: '挑第几个（从 0 开始，默认 0）' },
-      flip: { type: 'number', description: '翻几页（0–6）' },
+      pick: { type: 'number', description: '挑第几个（从 0 开始；填 0 或不填=按标签自动挑，不会总发第一张）' },
     },
     async execute(args) {
       const nick = String(args.nickname ?? '').trim()
@@ -2876,7 +2978,6 @@ export function apply(ctx, config) {
         nickname: nick,
         keyword: String(args.keyword || '大肥鱼'),
         pick: Number(args.pick) || 0,
-        flip: Math.max(0, Math.min(Number(args.flip) || 0, 6)),
       }, { timeoutMs: 240_000 })
       return r
     },
@@ -2884,48 +2985,74 @@ export function apply(ctx, config) {
 
   tool({
     name: 'dy_reconcile_pending',
-    description: '核对「发送状态待核对」的回复：查回复列表，已经发出去的记为成功，没发的保持失败。用来清掉卡住的 pending。',
+    description: '核对发送结果。评论回复会去列表里查：查到才记成功，查不到保持未发送。关机留下的 pending 会变成 interrupted，这里一并列出。interrupted 和 unknown 都不是已发送，本工具不会自动重发。',
     parameters: {
       limit: { type: 'number', description: '最多核对几条（默认 10）' },
     },
     async execute(args) {
       refreshCfg()
       const limit = Math.max(1, Math.min(Number(args.limit) || 10, 50))
-      const led = readLedger()
-      const replies = led.replies || {}
-      const out = []
-      let checked = 0
-      let verified = 0
-      for (const [cid, rec] of Object.entries(replies)) {
-        if (checked >= limit) break
-        if (!rec || rec.ok === true || rec.verified === true) continue
-        if (!rec.aweme_id || !rec.text) continue
-        checked += 1
+      // ⭐ 两段式：锁内只做“取快照 / 合并回写”这种秒级操作，慢的核对调用放到锁外。
+      //    这样既不会用旧快照覆盖定时轮次刚写的账本，也不会因为最多 50×90s 的核对把轮次锁死。
+      const candidates = await withActionLock(stateDir, async () => {
+        const led = readLedger()
+        const replies = led.replies || {}
+        return Object.entries(replies)
+          .filter(([, rec]) => rec && rec.ok !== true && rec.verified !== true && rec.aweme_id && rec.text)
+          .slice(0, limit)
+          .map(([cid, rec]) => ({ cid, aweme_id: String(rec.aweme_id), parent: String(cid), text: String(rec.text) }))
+      })
+      const results = []
+      for (const item of candidates) {
         try {
           const r = await call('douyin_check_reply', {
-            aweme_id: String(rec.aweme_id),
-            parent_cid: String(cid),
-            text: String(rec.text),
+            aweme_id: item.aweme_id,
+            parent_cid: item.parent,
+            text: item.text,
           }, { timeoutMs: 90_000 })
-          if (r && r.found) {
+          results.push({ cid: item.cid, found: Boolean(r && r.found), real_cid: String((r && r.cid) || '') })
+        } catch (e) {
+          results.push({ cid: item.cid, error: String(e?.message ?? e) })
+        }
+      }
+      return withActionLock(stateDir, async () => {
+        const led = readLedger()
+        const replies = led.replies || {}
+        const out = []
+        let checked = 0
+        let verified = 0
+        for (const item of results) {
+          const rec = replies[item.cid]
+          if (!rec) { out.push({ cid: item.cid, status: 'gone' }); continue }
+          checked += 1
+          if (item.error) {
+            out.push({ cid: item.cid, status: 'error', error: item.error })
+            continue
+          }
+          if (item.found) {
             rec.ok = true
             rec.verified = true
             rec.reconciled_at = new Date().toISOString()
-            rec.real_cid = r.cid || ''
+            rec.real_cid = item.real_cid
             if (rec.user) appendRepliedUser(rec.user)
             verified += 1
-            out.push({ cid, status: 'verified', real_cid: r.cid || '' })
+            out.push({ cid: item.cid, status: 'verified', real_cid: item.real_cid })
           } else {
             rec.reconciled_at = new Date().toISOString()
-            out.push({ cid, status: 'not-found' })
+            out.push({ cid: item.cid, status: 'not-found' })
           }
-        } catch (e) {
-          out.push({ cid, status: 'error', error: String(e?.message ?? e) })
         }
-      }
-      writeLedger(led)
-      log(`核对 pending：查了 ${checked} 条，确认 ${verified} 条`)
-      return { ok: true, checked, verified, items: out }
+        writeLedger(led)
+        const interrupted = Object.entries(led.actions || {})
+          .filter(([, rec]) => rec && ['interrupted', 'unknown', 'pending'].includes(rec.status))
+          .slice(0, limit)
+          .map(([key, rec]) => ({ key, kind: rec.kind || '', status: rec.status, error: rec.error || '' }))
+        const dmHeld = readDmLog().filter((it) => it && ['interrupted', 'unknown', 'pending'].includes(it.status) && !it.replied)
+          .slice(0, limit)
+          .map((it) => ({ name: it.name || '', status: it.status, error: it.error || '' }))
+        log(`核对 pending：查了 ${checked} 条，确认 ${verified} 条；另有 ${interrupted.length} 条动作、${dmHeld.length} 条私信待核对`)
+        return { ok: true, checked, verified, items: out, interrupted, dmHeld, note: '只有 verified 为真才算发出。待核对的条目不会自动重发。' }
+      })
     },
   })
 
@@ -3987,7 +4114,8 @@ export function apply(ctx, config) {
           lastReplyCheckAt = new Date().toISOString()
           try {
             const r = await replyRound({ count: cfg.replyPerRun })
-            log(`定时看评论：${r?.ok ? `发出 ${r.sent} 条` : (r?.error || '没跑成')}`)
+            log(`定时看评论：${r?.ok ? `确认发出 ${r.sent} 条` : (r?.error || '没跑成')}`)
+            if (r?.ok && Number(r.sent) > 0) notifyEar('抖音评论', `有 ${r.sent} 条回复已核对。未核对的不会显示为已发出。`)
           } catch (e) {
             log(`定时看评论出错（已兜住）：${e?.message ?? e}`)
           } finally {

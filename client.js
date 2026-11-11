@@ -592,7 +592,7 @@ window.__ModuleLoader__.load({
               ? (win.opening ? `正在谷时窗口（${win.label || ''}）` : '按日期分组；封面 + 标题 + 数据，点卡片进抖音原片')
               : `共 ${watched.length} 条，按日期分组（点任意一张进原片）`)),
           watched !== null ? (watched.length ? (() => {
-            // ⭐ 按日期分组（使用者：要分日期）
+            // ⭐ 按日期分组（使用者：要分日期，新日期在上、旧日期在底下）
             const order = []
             const byDay = new Map()
             for (const v of watched) {
@@ -600,6 +600,12 @@ window.__ModuleLoader__.load({
               if (!byDay.has(d)) { byDay.set(d, []); order.push(d) }
               byDay.get(d).push(v)
             }
+            // 日期倒序：2026-10-30 在最上面，「未知日期」垫底
+            order.sort((a, b) => {
+              if (a === '未知日期') return 1
+              if (b === '未知日期') return -1
+              return a < b ? 1 : a > b ? -1 : 0
+            })
             const card = (v) => h('a', {
               key: v.aweme_id, 'data-dy-item': '', 'data-dy-card': '',
               href: v.url, target: '_blank', rel: 'noreferrer',
@@ -823,7 +829,7 @@ window.__ModuleLoader__.load({
           h('div', { 'data-dy-row': '' },
             h('div', { 'data-dy-grow': '' }, h('div', { 'data-dy-label': '' }, '监听方式'),
               Note('监听现有网页连接及消息区域变化；旧的秒数设置不再控制私信读取频率'))),
-          dmInfo?.watcher ? Note(dmInfo.watcher.error ? '监听异常：' + dmInfo.watcher.error : dmInfo.watcher.connected ? '事件监听已连接（切回本页刷新状态）' : '事件监听待连接或已关闭') : null,
+          dmInfo?.watcher ? Note(dmInfo.watcher.error ? '监听异常：' + dmInfo.watcher.error + '。掉线后会自己重连，不会占用刷视频的标签。' : dmInfo.watcher.connected ? '事件监听已连接。新消息会在系统通知里提示；切回本页可看状态。' : '事件监听待连接或已关闭') : null,
           h('div', { 'data-dy-row': '' },
             h('div', { 'data-dy-grow': '' }, h('div', { 'data-dy-label': '' }, '只回谁（昵称）'),
               Note('在「可以主动发消息的人」名单里再筛一次；留空 = 名单里的人全回')),
@@ -999,6 +1005,12 @@ window.__ModuleLoader__.load({
         if (!byDay.has(d)) { byDay.set(d, []); order.push(d) }
         byDay.get(d).push(v)
       }
+      // 日期倒序：新日期在上，旧日期在底下（未知日期垫底）
+      order.sort((a, b) => {
+        if (a === '未知日期') return 1
+        if (b === '未知日期') return -1
+        return a < b ? 1 : a > b ? -1 : 0
+      })
       const card = (v) => h('a', {
         key: v.aweme_id, 'data-dy-item': '', 'data-dy-card': '',
         href: v.url, target: '_blank', rel: 'noreferrer',
